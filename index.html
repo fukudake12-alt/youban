@@ -476,6 +476,7 @@ function arrowHeadSegments(tipX, tipY, fromX, fromY, size){
     [[tipX,tipY],[tipX+size*Math.cos(a2), tipY+size*Math.sin(a2)]],
   ];
 }
+let clipboardSrc = null;    // Ctrl+C時点のビューポート（ページ回転差の補正用）
 let clipboard = [];         // コピー＆ペースト用クリップボード
 let dragging = false;
 let dragStartPdf = null;         // ドラッグ開始時のPDF座標
@@ -636,6 +637,7 @@ async function loadFiles(fileList, append){
 
   const startIdx = pdfFiles.length;
   const pendingRestores = [];
+  let droppedRestoreCount = 0;   // ページ削除等で対応先が無くなり復元しなかった項目数
   for (const file of files){
     const buf = await file.arrayBuffer();
     const bytes = buf.slice(0);
@@ -653,7 +655,14 @@ async function loadFiles(fileList, append){
       const val = plDoc.catalog.lookup(PDFName.of("WeldToolData"));
       if (val){
         const payload = JSON.parse(val.decodeText());
-        if (payload && Array.isArray(payload.annots)) restoredAnnots = payload.annots;
+        if (payload && Array.isArray(payload.annots)){
+          // 外部ソフトでページを削除・並べ替え・抽出したPDFでは、埋め込みデータ内の
+          // ページ番号が実際のページとずれている。PDF内に残っている本ツール由来の
+          // アノテーション(WT-)の位置と突き合わせて、正しいページへ振り直す。
+          const rm = remapRestoredAnnotsToPages(plDoc, payload.annots);
+          restoredAnnots = rm.annots;
+          if (rm.dropped) droppedRestoreCount += rm.dropped;
+        }
       }
       let hasOwnAnnots = false;
       plDoc.getPages().forEach(page=>{
@@ -699,6 +708,9 @@ async function loadFiles(fileList, append){
     touchedPages.forEach(recalcNextNumForPage);
     setStatus(`前回配置した ${pendingRestores.reduce((s,r)=>s+r.restored.length,0)} 個の項目を復元しました`);
   }
+  if (droppedRestoreCount){
+    showToast(`削除済みページ等に対応する ${droppedRestoreCount} 個の項目は復元しませんでした`);
+  }
 
   if (append){
     curPage = pdfFiles[startIdx].offset;   // 追加したファイルの先頭ページへ移動
@@ -711,6 +723,104 @@ async function loadFiles(fileList, append){
   renderFileChips();
   await renderPage();
   setStatus(`${files.length} 個のPDFを読み込みました（全 ${totalPages} ページ / ${pdfFiles.length} ファイル）`);
+}
+
+
+/* ===================== 外部でページ操作されたPDFの復元補正 =====================
+ * WeldToolData(埋め込みデータ)のページ番号は「保存時点のページ位置」。
+ * Acrobat等で前方のページを削除・並べ替えすると実際のページとずれ、
+ * 「該当ページが空白」「削除前のページ番号の位置に残る」といった不具合になる。
+ * PDFに残っているWT-アノテーションの座標（円の中心・線の端点）と埋め込みデータを
+ * 照合し、各項目を実際に存在するページへ振り直す。対応が取れない項目
+ * （削除されたページ上にあったもの）は復元しない。 */
+function collectToolAnnotKeys(plDoc, page){
+  const ctx = plDoc.context;
+  const keys = new Set(), nums = new Set();
+  const kf = (x,y)=>`${Math.round(x*2)},${Math.round(y*2)}`;   // 0.5単位で丸めて照合
+  const arrNums = (v)=>{
+    try{ const a = ctx.lookup(v); return a.asArray().map(n=>ctx.lookup(n).asNumber()); }catch(e){ return null; }
+  };
+  const annotsRef = page.node.get(PDFName.of("Annots"));
+  const arr = annotsRef ? ctx.lookup(annotsRef) : null;
+  let count = 0;
+  if (arr && typeof arr.size === "function"){
+    for (let i=0;i<arr.size();i++){
+      try{
+        const d = ctx.lookup(arr.get(i));
+        const nm = d.get(PDFName.of("NM"));
+        const nmStr = (nm && nm.decodeText) ? nm.decodeText() : "";
+        if (!nmStr.startsWith("WT-")) continue;
+        count++;
+        const sub = String(d.get(PDFName.of("Subtype")));
+        if (sub === "/Circle"){
+          const r = arrNums(d.get(PDFName.of("Rect")));
+          if (r) keys.add(kf((r[0]+r[2])/2, (r[1]+r[3])/2));
+        } else if (sub === "/Line"){
+          const l = arrNums(d.get(PDFName.of("L")));
+          if (l && l.length>=4){ keys.add(kf(l[0],l[1])); keys.add(kf(l[2],l[3])); }
+        } else if (sub === "/FreeText"){
+          const c = d.get(PDFName.of("Contents"));
+          if (c && c.decodeText) nums.add(c.decodeText());
+        }
+      }catch(e){ /* 読めない注釈は無視 */ }
+    }
+  }
+  return { keys, nums, count, kf };
+}
+
+function remapRestoredAnnotsToPages(plDoc, stored){
+  const pages = plDoc.getPages();
+  const infos = pages.map(pg=>collectToolAnnotKeys(plDoc, pg));
+  const kf = (x,y)=>`${Math.round(x*2)},${Math.round(y*2)}`;
+
+  // 旧ページ番号ごとにグループ化
+  const groups = new Map();
+  stored.forEach(a=>{
+    if (!groups.has(a.page)) groups.set(a.page, []);
+    groups.get(a.page).push(a);
+  });
+
+  const anchorOf = (a)=>{
+    if (a.kind==="comment") return null;                       // PDFに書き出されない項目
+    if (isPathKind(a.kind)) return (a.points && a.points[0]) ? a.points[0] : null;
+    if (a.kind==="weld" || a.kind==="text") return [a.x, a.y];  // 円の中心
+    if (a.points && a.points.length) return a.points[0];        // 引き出し線の先端
+    return null;
+  };
+
+  // 各(旧ページ, 新ページ)の一致数を数える
+  const cand = [];
+  const noAnchorGroups = new Set();
+  groups.forEach((list, oldP)=>{
+    const anchors = list.map(anchorOf).filter(Boolean);
+    const weldNums = list.filter(a=>a.kind==="weld").map(a=>String(a.number));
+    if (!anchors.length){ noAnchorGroups.add(oldP); return; }
+    infos.forEach((info, newP)=>{
+      if (!info.count) return;
+      let hit = 0;
+      anchors.forEach(([x,y])=>{ if (info.keys.has(kf(x,y))) hit++; });
+      if (hit===0) return;
+      let numHit = 0;
+      weldNums.forEach(n=>{ if (info.nums.has(n)) numHit++; });
+      cand.push({ oldP, newP, score: hit + numHit, ratio: hit/anchors.length });
+    });
+  });
+  // 一致の多い順（同点なら同じページ番号を優先）に1対1で割り当てる
+  cand.sort((a,b)=> b.score-a.score || ((b.oldP===b.newP)-(a.oldP===a.newP)) || (a.newP-b.newP));
+  const mapTo = new Map(), usedNew = new Set();
+  cand.forEach(c=>{
+    if (c.ratio < 0.5) return;
+    if (mapTo.has(c.oldP) || usedNew.has(c.newP)) return;
+    mapTo.set(c.oldP, c.newP); usedNew.add(c.newP);
+  });
+
+  const out = []; let dropped = 0;
+  stored.forEach(a=>{
+    if (mapTo.has(a.page)) out.push({...a, page: mapTo.get(a.page)});
+    else if (noAnchorGroups.has(a.page) && a.page < pages.length) out.push(a);  // コメントのみのページは元の位置のまま
+    else dropped++;
+  });
+  return { annots: out, dropped };
 }
 
 async function removeFiles(filesToRemove){
@@ -2021,15 +2131,29 @@ function startBasePick(kind){
   showToast("基点を選択してください");
 }
 
+/* 基点からのオフセットは「PDF座標差」ではなく「画面(ビューポート)上の差 ÷ zoom」で保持する。
+   ページごとに /Rotate や向きが違う図面へ貼り付けても、見た目の向きが反転・回転しないようにするため。
+   貼り付け時は貼り付け先ページのビューポートでPDF座標へ戻す。 */
+function pdfOffToScreenOff(bx, by, x, y){
+  const [bvx,bvy] = curViewport.convertToViewportPoint(bx,by);
+  const [vx,vy]   = curViewport.convertToViewportPoint(x,y);
+  return [(vx-bvx)/zoom, (vy-bvy)/zoom];
+}
+function screenOffToPdf(px, py, ox, oy){
+  const [bvx,bvy] = curViewport.convertToViewportPoint(px,py);
+  return curViewport.convertToPdfPoint(bvx+ox*zoom, bvy+oy*zoom);
+}
+
 function offsetDataFor(a, bx, by){
   if (isPathKind(a.kind)){
     return { kind:a.kind, color:a.color, lw:a.lw,
-              pointsOff: a.points.map(([x,y])=>[x-bx, y-by]) };
+              pointsOff: a.points.map(([x,y])=>pdfOffToScreenOff(bx,by,x,y)) };
   }
+  const [xo,yo] = pdfOffToScreenOff(bx,by,a.x,a.y);
   return {
     kind: a.kind, text: a.text, color: a.color, lw: a.lw, r: a.r, fs: a.fs, font: a.font,
-    xOff: a.x - bx, yOff: a.y - by,
-    pointsOff: a.points ? a.points.map(([x,y])=>[x-bx, y-by]) : null,
+    xOff: xo, yOff: yo,
+    pointsOff: a.points ? a.points.map(([x,y])=>pdfOffToScreenOff(bx,by,x,y)) : null,
   };
 }
 
@@ -2070,16 +2194,17 @@ function updatePastePreview(px, py){
     if (isPathKind(d.kind)){
       annoCtx.beginPath();
       d.pointsOff.forEach(([ox,oy],i)=>{
-        const [vx,vy] = curViewport.convertToViewportPoint(px+ox, py+oy);
+        const [qx,qy] = screenOffToPdf(px,py,ox,oy);
+        const [vx,vy] = curViewport.convertToViewportPoint(qx,qy);
         if (i===0) annoCtx.moveTo(vx,vy); else annoCtx.lineTo(vx,vy);
       });
       annoCtx.lineWidth = d.lw; annoCtx.stroke();
       return;
     }
-    const nx = px + d.xOff, ny = py + d.yOff;
+    const [nx,ny] = screenOffToPdf(px,py,d.xOff,d.yOff);
     if (d.pointsOff){
       annoCtx.beginPath();
-      const full = [...d.pointsOff.map(([ox,oy])=>[px+ox,py+oy]), [nx,ny]];
+      const full = [...d.pointsOff.map(([ox,oy])=>screenOffToPdf(px,py,ox,oy)), [nx,ny]];
       full.forEach(([fx,fy],i)=>{
         const [vx,vy] = curViewport.convertToViewportPoint(fx,fy);
         if (i===0) annoCtx.moveTo(vx,vy); else annoCtx.lineTo(vx,vy);
@@ -2108,15 +2233,16 @@ function doPasteAt(px, py){
   const created = [];
   baseClipboard.forEach(d=>{
     if (isPathKind(d.kind)){
-      const points = d.pointsOff.map(([ox,oy])=>[px+ox, py+oy]);
+      const points = d.pointsOff.map(([ox,oy])=>screenOffToPdf(px,py,ox,oy));
       const na = { page:curPage, kind:d.kind, color:d.color, lw:d.lw, voided:false, points };
       annots.push(na); created.push(na);
       return;
     }
+    const [nx,ny] = screenOffToPdf(px,py,d.xOff,d.yOff);
     const na = {
       page: curPage, kind: d.kind, color: d.color, lw: d.lw, r: d.r, fs: d.fs, font: d.font, voided: false,
-      x: px + d.xOff, y: py + d.yOff,
-      points: d.pointsOff ? d.pointsOff.map(([ox,oy])=>[px+ox, py+oy]) : undefined,
+      x: nx, y: ny,
+      points: d.pointsOff ? d.pointsOff.map(([ox,oy])=>screenOffToPdf(px,py,ox,oy)) : undefined,
     };
     if (d.kind === "weld") na.number = nextNumberFor(curPage);
     else na.text = d.text;
@@ -2239,6 +2365,7 @@ document.addEventListener("keydown", e=>{
     if (selectedItems.length){
       e.preventDefault();
       clipboard = selectedItems.map(a=>JSON.parse(JSON.stringify(a)));
+      clipboardSrc = { vp: curViewport, zoom: zoom };
       setStatus(`${clipboard.length} 個をコピーしました`);
     }
   }
@@ -2246,6 +2373,7 @@ document.addEventListener("keydown", e=>{
     if (selectedItems.length){
       e.preventDefault();
       clipboard = selectedItems.map(a=>JSON.parse(JSON.stringify(a)));
+      clipboardSrc = { vp: curViewport, zoom: zoom };
       pushUndo();
       removeAnnotsWithRenumber(selectedItems);
       selectedItems = [];
@@ -2257,15 +2385,24 @@ document.addEventListener("keydown", e=>{
     if (clipboard.length){
       e.preventDefault();
       pushUndo();
-      const OFFSET = 15;
+      const OFFSET = 15;   // 画面上で右下へずらす量(zoom=1換算px)
+      // コピー元ページの画面座標 → 貼り付け先ページの画面座標 → PDF座標 と変換する。
+      // PDF座標のままずらすと、/Rotate の異なるページで向きが反転・回転してしまうため。
+      const src = clipboardSrc || { vp: curViewport, zoom: zoom };
+      const conv = ([x,y])=>{
+        const [sx,sy] = src.vp.convertToViewportPoint(x,y);
+        return curViewport.convertToPdfPoint(
+          sx/src.zoom*zoom + OFFSET*zoom,
+          sy/src.zoom*zoom + OFFSET*zoom);
+      };
       const pasted = clipboard.map(a=>{
         const copy = JSON.parse(JSON.stringify(a));
         copy.page = curPage;
         if (isPathKind(copy.kind)){
-          copy.points = copy.points.map(([x,y])=>[x+OFFSET, y-OFFSET]);
+          copy.points = copy.points.map(conv);
         } else {
-          copy.x += OFFSET; copy.y -= OFFSET;
-          if (copy.points) copy.points = copy.points.map(([x,y])=>[x+OFFSET, y-OFFSET]);
+          [copy.x, copy.y] = conv([copy.x, copy.y]);
+          if (copy.points) copy.points = copy.points.map(conv);
         }
         if (copy.kind === "weld"){
           copy.number = nextNumberFor(curPage);
@@ -2276,6 +2413,7 @@ document.addEventListener("keydown", e=>{
       selectedItems = pasted;
       // 次回のCtrl+Vでさらにずらして貼れるよう、クリップボード側の基準位置も更新
       clipboard = pasted.map(a=>JSON.parse(JSON.stringify(a)));
+      clipboardSrc = { vp: curViewport, zoom: zoom };
       redrawAnnotations();
       setStatus(`${pasted.length} 個を貼り付けました`);
     }
