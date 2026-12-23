@@ -212,7 +212,6 @@
         <button class="tool" id="btnOpen" title="複数のPDFをまとめて開けます（ダイアログでCtrl/Cmd+クリックまたはShift+クリックで複数選択）">📂 開く</button>
         <button class="tool" id="btnAdd" title="複数のPDFをまとめて追加できます（ダイアログでCtrl/Cmd+クリックまたはShift+クリックで複数選択）">➕ PDF追加</button>
         <button class="tool" id="btnSave" disabled>💾 PDFで保存</button>
-        <button class="tool" id="btnSavePdfJpeg" disabled title="ページごとに1枚のJPEG画像として保存します">🖼️ JPEGで保存</button>
       </div>
       <div class="sep"></div>
     </div>
@@ -718,7 +717,6 @@ async function loadFiles(fileList, append){
 
   dropHint.style.display = "none";
   document.getElementById("btnSave").disabled = false;
-  document.getElementById("btnSavePdfJpeg").disabled = false;
   updateUndoRedoButtons();
   renderFileChips();
   await renderPage();
@@ -851,7 +849,6 @@ async function removeFiles(filesToRemove){
     isDirty = false;
     dropHint.style.display = "flex";
     document.getElementById("btnSave").disabled = true;
-    document.getElementById("btnSavePdfJpeg").disabled = true;
     pdfCtx.clearRect(0,0,pdfCanvas.width,pdfCanvas.height);
     annoCtx.clearRect(0,0,annoCanvas.width,annoCanvas.height);
     pageLabel.textContent = "- / -";
@@ -1325,7 +1322,7 @@ function cssFontFamily(key){
 
 function drawAnnotation(a, opts){
   // opts省略時は従来通り画面編集用のannoCtx/curViewport/zoom/選択状態を使う。
-  // JPEG書き出し（renderAnnotationsToJpegBlob）など画面外への描画では、
+  // 画面外への描画では、
   // opts経由で任意のctx・viewport・スケールを渡せるようにしてある。
   const ctx = (opts && opts.ctx) || annoCtx;
   const viewport = (opts && opts.viewport) || curViewport;
@@ -2564,7 +2561,7 @@ function buildCircleAnnot(doc, {x, y, r, lw, col, voided, rotAngle}){
   content += "Q";
   const th = (rotAngle||0) * Math.PI/180;
   const cos = Math.cos(th), sin = Math.sin(th);
-  const apStream = ctx.stream(content, {
+  const apStream = ctx.flateStream(content, {
     Type:"XObject", Subtype:"Form", FormType:1,
     BBox:bbox, Matrix:[cos,sin,-sin,cos,0,0], Resources:{},
   });
@@ -2589,7 +2586,7 @@ function buildLineAnnot(doc, {x1, y1, x2, y2, lw, col}){
   const miny = Math.min(y1,y2)-pad, maxy = Math.max(y1,y2)+pad;
   const [cr,cg,cb] = colorArr(col);
   const content = `q\n${lw} w\n${cr} ${cg} ${cb} RG\n${x1} ${y1} m\n${x2} ${y2} l\nS\nQ`;
-  const apStream = ctx.stream(content, {
+  const apStream = ctx.flateStream(content, {
     Type:"XObject", Subtype:"Form", FormType:1,
     BBox:[minx,miny,maxx,maxy], Resources:{},
   });
@@ -2640,7 +2637,7 @@ function buildFreeTextAnnot(doc, {x, y, text, fs, font, col, rotAngle, box, void
   const xs = corners.map(c=>c[0]), ys = corners.map(c=>c[1]);
   const minx = Math.min(...xs), maxx = Math.max(...xs), miny = Math.min(...ys), maxy = Math.max(...ys);
 
-  const apStream = ctx.stream(contentBody, {
+  const apStream = ctx.flateStream(contentBody, {
     Type:"XObject", Subtype:"Form", FormType:1,
     BBox: localBBox, Matrix:[cos,sin,-sin,cos,0,0],
     Resources:{ Font:{ F1: font.ref } },
@@ -2695,79 +2692,23 @@ function downloadBlob(blob, suggestedName){
   setTimeout(()=>{ link.remove(); URL.revokeObjectURL(url); }, 60000);
 }
 
-/* ===================== JPEG書き出し（画面表示相当の解像度） ===================== */
-// 印刷用の高解像度ではなく、共有・確認用途を想定した「ズーム1倍表示時と同程度」の
-// 解像度に固定する。RENDER_MIN_ZOOMは低ズーム時でも一定の鮮明さを保つための
-// 既存の基準値を流用しているだけで、印刷解像度が必要になった場合はこの1箇所
-// （JPEG_EXPORT_SCALE）を差し替えれば対応できる。
-const JPEG_EXPORT_SCALE = RENDER_MIN_ZOOM * dpr;
-const JPEG_QUALITY = 0.92;
-
-async function renderPageToJpegBlob(pf, localIdx){
-  const page = await pf.pdfjsDoc.getPage(localIdx+1);
-  const viewport = page.getViewport({ scale: JPEG_EXPORT_SCALE });
-  const canvas = document.createElement("canvas");
-  canvas.width = viewport.width;
-  canvas.height = viewport.height;
-  const ctx = canvas.getContext("2d");
-  await page.render({ canvasContext: ctx, viewport }).promise;
-
-  // PDF保存時と同じ基準：コメント（自分用メモ）は画像にも焼き込まない
-  const globalPage = pf.offset + localIdx;
-  const pageAnnots = annots.filter(a=>a.page===globalPage && a.kind!=="comment");
-  for (const a of pageAnnots){
-    drawAnnotation(a, { ctx, viewport, zoom: JPEG_EXPORT_SCALE, selected:false });
-  }
-
-  return await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY));
-}
-
-async function saveFileAsJpegPages(pf, prefix, warnings, savedNames){
-  const baseName = pf.name.replace(/\.pdf$/i, "");
-  for (let localIdx=0; localIdx<pf.pageCount; localIdx++){
-    try{
-      const blob = await renderPageToJpegBlob(pf, localIdx);
-      if (!blob){ warnings.push(`${pf.name}: ${localIdx+1}ページ目のJPEG変換に失敗しました`); continue; }
-      // PDFが複数ページの場合、1ページ=1ファイルとしてページ番号を付けて出力する
-      const suggestedName = `${prefix ? prefix+"_" : ""}${baseName}_p${localIdx+1}.jpg`;
-      downloadBlob(blob, suggestedName);
-      savedNames.push(suggestedName);
-      // 連続ダウンロードがブラウザにブロックされにくいよう少し間隔を空ける
-      await new Promise(r=>setTimeout(r, 300));
-    }catch(err){
-      console.error(err);
-      warnings.push(`${pf.name}: ${localIdx+1}ページ目のJPEG変換に失敗しました（${err.message}）`);
+// どこからも参照されていないオブジェクト（前回保存分の注釈やフォント）を削除する。
+// pdf-libは参照を外しただけでは中身を消さないため、再保存のたびに容量が増えてしまう。
+function removeUnusedObjects(doc){
+  const { PDFRef, PDFDict, PDFArray, PDFStream } = PDFLib;
+  const ctx = doc.context;
+  const used = new Set();
+  const stack = Object.values(ctx.trailerInfo).filter(Boolean);
+  while (stack.length){
+    const o = stack.pop();
+    if (o instanceof PDFRef){
+      if (!used.has(o)){ used.add(o); stack.push(ctx.lookup(o)); }
     }
+    else if (o instanceof PDFDict) stack.push(...o.values());
+    else if (o instanceof PDFArray) stack.push(...o.asArray());
+    else if (o instanceof PDFStream) stack.push(...o.dict.values());
   }
-}
-
-async function saveFilesAsJpeg(targetFiles){
-  if (!targetFiles.length) return;
-  const prefix = await askSavePrefix("jpg");
-  if (prefix === null){ setStatus("保存をキャンセルしました"); return; }
-
-  setStatus("JPEGを書き出しています...");
-  const warnings = [];
-  const savedNames = [];
-  try{
-    for (const pf of targetFiles){
-      await saveFileAsJpegPages(pf, prefix, warnings, savedNames);
-    }
-    const savedList = savedNames.length<=3
-      ? savedNames.join("、")
-      : `${savedNames.slice(0,3).join("、")} 他${savedNames.length-3}件`;
-    if (warnings.length){
-      setStatus(`JPEG保存が完了しました（${savedNames.length} 個 / ブラウザの「ダウンロード」フォルダへ保存: ${savedList}）。ただし一部警告あり: ${warnings[0]}${warnings.length>1?` 他${warnings.length-1}件`:""}`);
-      console.warn(warnings);
-    } else {
-      setStatus(`JPEG保存が完了しました。ブラウザの「ダウンロード」フォルダへ保存: ${savedList}`);
-    }
-    // JPEGは編集をやり直せない画像出力のため、PDF保存(isDirty=false)とは異なり
-    // 「保存済み」扱いにはしない（離脱確認・上書き確認はPDF保存の有無を基準にする）
-  }catch(err){
-    console.error(err);
-    setStatus("JPEG保存中にエラーが発生しました: "+err.message);
-  }
+  ctx.enumerateIndirectObjects().forEach(([ref])=>{ if (!used.has(ref)) ctx.delete(ref); });
 }
 
 async function saveFiles(targetFiles){
@@ -2913,6 +2854,8 @@ async function saveFiles(targetFiles){
       });
       doc.catalog.set(PDFName.of("WeldToolData"), PDFHexString.fromText(dataPayload));
 
+      await doc.flush(); // フォントを確定させてから不要データを削除する
+      removeUnusedObjects(doc);
       const outBytes = await doc.save();
       const blob = new Blob([outBytes], {type:"application/pdf"});
       const suggestedName = nameFor(pf);
@@ -2940,7 +2883,6 @@ async function saveFiles(targetFiles){
 }
 
 document.getElementById("btnSave").onclick = ()=> saveFiles(pdfFiles);
-document.getElementById("btnSavePdfJpeg").onclick = ()=> saveFilesAsJpeg(pdfFiles);
 document.getElementById("btnSaveSelectedFiles").onclick = ()=>{
   const targets = pdfFiles.filter(pf=>pf.selected);
   if (!targets.length){ setStatus("保存するPDFにチェックを入れてください"); return; }
